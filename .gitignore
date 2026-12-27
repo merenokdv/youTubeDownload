@@ -1,0 +1,6 @@
+.venv/
+downloads/
+done.txt
+failed.txt
+__pycache__/
+*.pyc

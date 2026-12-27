@@ -1,0 +1,14 @@
+# Очередь на скачивание — по одной ссылке на строку.
+# Запуск:  .venv/bin/python download.py
+#
+# Без пометки качается ВИДЕО:
+#   https://www.youtube.com/watch?v=xxxx
+#
+# Чтобы сразу получить MP3 для машины, поставь audio:
+#   audio https://www.youtube.com/watch?v=yyyy
+#   https://youtu.be/zzzz audio
+#   https://youtu.be/zzzz | audio
+#
+# После успеха ссылка уйдёт в done.txt и исчезнет отсюда.
+# Неудачные попадут в failed.txt и останутся здесь.
+
