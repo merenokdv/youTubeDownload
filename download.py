@@ -4,8 +4,12 @@
 from __future__ import annotations
 
 import argparse
+import os
 import re
+import shutil
+import subprocess
 import sys
+import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from pathlib import Path
@@ -27,6 +31,23 @@ MIN_FILE_BYTES = 10_000
 AUDIO_TOKENS = {"audio", "mp3", "a", "звук", "аудио"}
 VIDEO_TOKENS = {"video", "vid", "v", "видео"}
 SKIP_SUFFIXES = {".part", ".ytdl", ".temp", ".tmp"}
+AUTH_ERROR_MARKERS = (
+    "sign in to confirm your age",
+    "confirm your age",
+    "age-restricted",
+    "inappropriate for some users",
+    "use --cookies-from-browser",
+    "use --cookies for the authentication",
+)
+DEFAULT_COOKIES_FILE = Path("cookies.txt")
+DOWNLOAD_ATTEMPTS = 3
+RETRYABLE_ERROR_MARKERS = (
+    "http error 403",
+    "http error 429",
+    "timed out",
+    "temporarily unavailable",
+    "connection reset",
+)
 
 
 @dataclass(frozen=True)
@@ -108,6 +129,22 @@ def parse_args() -> argparse.Namespace:
         "--keep-queue",
         action="store_true",
         help="Не трогать urls.txt после скачивания",
+    )
+    parser.add_argument(
+        "--cookies",
+        type=Path,
+        default=None,
+        help="Файл cookies.txt (если нет, берётся ./cookies.txt при наличии)",
+    )
+    parser.add_argument(
+        "--cookies-from-browser",
+        default=None,
+        help="Брать cookies из браузера: chrome, chromium, firefox, brave ...",
+    )
+    parser.add_argument(
+        "--no-cookie-retry",
+        action="store_true",
+        help="Не повторять возрастные ролики с cookies из браузера",
     )
     return parser.parse_args()
 
@@ -229,34 +266,122 @@ def mode_output_dir(root: Path, mode: str) -> Path:
     return root / ("audio" if mode == "audio" else "video")
 
 
+def _is_executable(path: Path | str | None) -> Path | None:
+    if not path:
+        return None
+    candidate = Path(path)
+    if candidate.is_file() and os.access(candidate, os.X_OK):
+        return candidate
+    return None
+
+
+def find_deno() -> Path | None:
+    for candidate in (
+        shutil.which("deno"),
+        Path.home() / ".deno" / "bin" / "deno",
+        Path.home() / ".local" / "bin" / "deno",
+    ):
+        found = _is_executable(candidate)
+        if found:
+            return found
+    return None
+
+
+def _node_major(path: Path) -> int | None:
+    try:
+        version = subprocess.check_output(
+            [str(path), "-v"],
+            text=True,
+            timeout=5,
+        ).strip()
+        return int(version.lstrip("vV").split(".", 1)[0])
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+
+
+def find_node() -> Path | None:
+    candidates: list[Path | str | None] = [shutil.which("node")]
+    nvm_dir = Path.home() / ".nvm" / "versions" / "node"
+    if nvm_dir.is_dir():
+        candidates.extend(sorted(nvm_dir.glob("v*/bin/node"), reverse=True))
+    seen: set[Path] = set()
+    for candidate in candidates:
+        found = _is_executable(candidate)
+        if not found or found in seen:
+            continue
+        seen.add(found)
+        major = _node_major(found)
+        if major is not None and major >= 22:
+            return found
+    return None
+
+
+def detect_js_runtimes() -> tuple[dict, str]:
+    runtimes: dict[str, dict[str, str]] = {}
+    labels: list[str] = []
+    deno = find_deno()
+    if deno:
+        runtimes["deno"] = {"path": str(deno)}
+        labels.append(f"deno ({deno})")
+    node = find_node()
+    if node:
+        runtimes["node"] = {"path": str(node)}
+        labels.append(f"node ({node})")
+    if not runtimes:
+        return {}, "нет — YouTube часто отвечает 403"
+    return runtimes, ", ".join(labels)
+
+
+def detect_browser() -> str | None:
+    home = Path.home()
+    if (home / ".config" / "google-chrome").is_dir():
+        return "chrome"
+    if (home / ".config" / "chromium").is_dir():
+        return "chromium"
+    if (home / ".mozilla" / "firefox").is_dir():
+        return "firefox"
+    return None
+
+
+def resolve_cookie_settings(args: argparse.Namespace) -> dict:
+    settings: dict = {}
+    cookie_file = args.cookies
+    if cookie_file is None and DEFAULT_COOKIES_FILE.is_file():
+        cookie_file = DEFAULT_COOKIES_FILE
+    if cookie_file is not None:
+        settings["cookiefile"] = str(cookie_file)
+    if args.cookies_from_browser:
+        settings["cookiesfrombrowser"] = (args.cookies_from_browser,)
+    return settings
+
+
+def browser_retry_settings(args: argparse.Namespace) -> dict:
+    if args.no_cookie_retry or args.cookies_from_browser or args.cookies:
+        return {}
+    if DEFAULT_COOKIES_FILE.is_file():
+        return {}
+    browser = detect_browser()
+    if not browser:
+        return {}
+    return {"cookiesfrombrowser": (browser,)}
+
+
+def needs_auth(error: str) -> bool:
+    text = error.lower()
+    return any(marker in text for marker in AUTH_ERROR_MARKERS)
+
+
+def is_retryable(error: str) -> bool:
+    text = error.lower()
+    return any(marker in text for marker in RETRYABLE_ERROR_MARKERS)
+
+
 def build_ydl_opts(args: argparse.Namespace, mode: str) -> dict:
     out_dir = mode_output_dir(args.output, mode)
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    if mode == "audio":
-        return {
-            "format": QUALITY_PRESETS["audio"],
-            "outtmpl": str(out_dir / "%(title)s [%(id)s].%(ext)s"),
-            "noplaylist": True,
-            "ignoreerrors": False,
-            "retries": 5,
-            "fragment_retries": 5,
-            "concurrent_fragment_downloads": 4,
-            "quiet": True,
-            "no_warnings": True,
-            "postprocessors": [
-                {
-                    "key": "FFmpegExtractAudio",
-                    "preferredcodec": args.audio_format,
-                    "preferredquality": str(args.audio_quality),
-                }
-            ],
-        }
-
-    return {
-        "format": QUALITY_PRESETS[args.quality],
+    opts: dict = {
         "outtmpl": str(out_dir / "%(title)s [%(id)s].%(ext)s"),
-        "merge_output_format": "mp4",
         "noplaylist": True,
         "ignoreerrors": False,
         "retries": 5,
@@ -265,6 +390,33 @@ def build_ydl_opts(args: argparse.Namespace, mode: str) -> dict:
         "quiet": True,
         "no_warnings": True,
     }
+    js_runtimes = getattr(args, "js_runtimes", None)
+    if js_runtimes:
+        opts["js_runtimes"] = js_runtimes
+    opts.update(resolve_cookie_settings(args))
+
+    if mode == "audio":
+        opts.update(
+            {
+                "format": QUALITY_PRESETS["audio"],
+                "postprocessors": [
+                    {
+                        "key": "FFmpegExtractAudio",
+                        "preferredcodec": args.audio_format,
+                        "preferredquality": str(args.audio_quality),
+                    }
+                ],
+            }
+        )
+        return opts
+
+    opts.update(
+        {
+            "format": QUALITY_PRESETS[args.quality],
+            "merge_output_format": "mp4",
+        }
+    )
+    return opts
 
 
 def find_downloaded_file(output_dir: Path, video_id: str, mode: str, audio_format: str) -> Path | None:
@@ -296,8 +448,54 @@ def extract_video_id(url: str, info: dict | None) -> str:
     return match.group(1) if match else ""
 
 
-def download_one(item: QueueItem, opts: dict, output_dir: Path, audio_format: str) -> dict:
+def download_one(
+    item: QueueItem,
+    opts: dict,
+    output_dir: Path,
+    audio_format: str,
+    cookie_retry: dict | None = None,
+) -> dict:
     """Download one queue item and verify the file exists on disk."""
+    result = _download_with_retries(item, opts, output_dir, audio_format)
+    if result["ok"] or not cookie_retry or not needs_auth(result["error"]):
+        return result
+
+    retry_opts = dict(opts)
+    retry_opts.update(cookie_retry)
+    retried = _download_with_retries(item, retry_opts, output_dir, audio_format)
+    if retried["ok"]:
+        return retried
+    retried["error"] = (
+        f"{retried['error']} | повтор с cookies браузера тоже не удался"
+    )
+    return retried
+
+
+def _download_with_retries(
+    item: QueueItem,
+    opts: dict,
+    output_dir: Path,
+    audio_format: str,
+) -> dict:
+    result = _download_attempt(item, opts, output_dir, audio_format)
+    attempt = 1
+    while (
+        not result["ok"]
+        and attempt < DOWNLOAD_ATTEMPTS
+        and is_retryable(result["error"])
+    ):
+        attempt += 1
+        time.sleep(2 * (attempt - 1))
+        result = _download_attempt(item, opts, output_dir, audio_format)
+    return result
+
+
+def _download_attempt(
+    item: QueueItem,
+    opts: dict,
+    output_dir: Path,
+    audio_format: str,
+) -> dict:
     result = {
         "url": item.url,
         "mode": item.mode,
@@ -381,11 +579,19 @@ def main() -> int:
     workers = min(args.workers, len(items))
     video_n = sum(1 for item in items if item.mode == "video")
     audio_n = sum(1 for item in items if item.mode == "audio")
+    args.js_runtimes, runtime_label = detect_js_runtimes()
+    cookie_retry = browser_retry_settings(args)
 
     print(f"В очереди : {len(items)}  (видео {video_n}, аудио {audio_n})")
     print(f"Качество  : {args.quality}")
     print(f"Аудио     : {args.audio_format} {args.audio_quality}k")
     print(f"Потоки    : {workers}{' (по порядку)' if workers == 1 else ''}")
+    print(f"JS runtime: {runtime_label}")
+    if cookie_retry:
+        browser = cookie_retry["cookiesfrombrowser"][0]
+        print(f"Cookies   : повтор для 18+ через {browser}")
+    elif resolve_cookie_settings(args):
+        print("Cookies   : включены")
     print(f"Папка     : {args.output.resolve()}")
     print(f"Очередь   : {args.file.resolve()}")
     print("-" * 50)
@@ -395,7 +601,7 @@ def main() -> int:
     def run_item(item: QueueItem) -> dict:
         opts = build_ydl_opts(args, item.mode)
         out_dir = mode_output_dir(args.output, item.mode)
-        return download_one(item, opts, out_dir, args.audio_format)
+        return download_one(item, opts, out_dir, args.audio_format, cookie_retry)
 
     if workers == 1:
         for i, item in enumerate(items, start=1):

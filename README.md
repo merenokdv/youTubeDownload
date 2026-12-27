@@ -6,13 +6,16 @@
 
 ## Установка
 
-Нужны Python 3.10+, `ffmpeg` и зависимости:
+Нужны Python 3.10+, `ffmpeg`, JavaScript runtime для YouTube (`deno`) и зависимости:
 
 ```bash
 cd /home/kot9/youTubeDownload
 python3 -m venv .venv
 .venv/bin/pip install -r requirements.txt
 ```
+
+`deno` должен быть доступен скрипту. Подойдёт установка в `~/.deno/bin/deno`.
+Без JS runtime YouTube часто отвечает `HTTP Error 403: Forbidden`.
 
 Запускай через `.venv/bin/python` — там актуальный `yt-dlp`.
 
@@ -90,6 +93,9 @@ https://youtu.be/bbbb | audio
 | `--audio-format` | Формат аудио | `mp3` |
 | `--audio-quality` | Битрейт kbps | `192` |
 | `--keep-queue` | Не удалять успешные ссылки из `urls.txt` | выкл. |
+| `--cookies-from-browser` | Cookies из браузера (`chrome`, `firefox` …) | выкл. |
+| `--cookies` | Файл `cookies.txt` | `./cookies.txt`, если есть |
+| `--no-cookie-retry` | Не повторять 18+ ролики с cookies браузера | выкл. |
 
 ## Файлы проекта
 
@@ -102,8 +108,18 @@ https://youtu.be/bbbb | audio
 | `downloads/audio/` | Готовые mp3 |
 | `download.py` | Скрипт |
 
+Ролики с возрастным ограничением скрипт сначала качает как обычно, а если YouTube просит вход — повторяет с cookies из Chrome/Firefox.
+
 ## Если YouTube перестал качаться
 
 ```bash
-.venv/bin/pip install -U yt-dlp
+.venv/bin/pip install -U "yt-dlp[default]"
 ```
+
+Проверь, что находится Deno:
+
+```bash
+~/.deno/bin/deno --version
+```
+
+Если ошибка `HTTP Error 403: Forbidden`, почти всегда нет рабочего JS runtime или устарел `yt-dlp`.
